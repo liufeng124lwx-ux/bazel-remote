@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	auth "github.com/abbot/go-http-auth"
 
@@ -162,6 +163,11 @@ func run(ctx *cli.Context) error {
 		disk.WithProxyMaxBlobSize(c.MaxProxyBlobSize),
 		disk.WithMaxSizeHardLimit(int64(c.MaxSizeHardLimit) * 1024 * 1024 * 1024),
 		disk.WithAccessLogger(c.AccessLogger),
+		disk.WithFsync(!c.DisableFsync),
+		disk.WithLoadInBackground(c.LoadInBackground),
+		disk.WithDiskWriteConcurrency(c.MaxConcurrentDiskWrites),
+		disk.WithEvictionWorkers(c.EvictionWorkers),
+		disk.WithIdleTrimTargetPercent(c.IdleTrimTargetPercent),
 	}
 	if c.ProxyBackend != nil {
 		opts = append(opts, disk.WithProxyBackend(c.ProxyBackend))
@@ -234,16 +240,36 @@ func run(ctx *cli.Context) error {
 	return servers.Wait()
 }
 
+const (
+	defaultHTTPIdleTimeout = 2 * time.Minute
+
+	// Limit how long a client may take to send the request headers, so
+	// that stalled connections do not pile up.
+	httpReadHeaderTimeout = time.Minute
+)
+
 func startHttpServer(c *config.Config, httpServer **http.Server,
 	htpasswdChecker *authcache.Checker, idleTimer *idle.Timer,
 	httpSem *semaphore.Weighted, diskCache disk.Cache) error {
 
+	idleTimeout := c.HTTPIdleTimeout
+	if idleTimeout == 0 {
+		// Close keep-alive connections of clients that went away
+		// (eg laptops that went to sleep), instead of keeping them
+		// open forever.
+		idleTimeout = defaultHTTPIdleTimeout
+	} else if idleTimeout < 0 {
+		idleTimeout = 0 // No timeout.
+	}
+
 	mux := http.NewServeMux()
 	*httpServer = &http.Server{
-		Handler:      mux,
-		ReadTimeout:  c.HTTPReadTimeout,
-		TLSConfig:    c.TLSConfig,
-		WriteTimeout: c.HTTPWriteTimeout,
+		Handler:           mux,
+		ReadTimeout:       c.HTTPReadTimeout,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		TLSConfig:         c.TLSConfig,
+		WriteTimeout:      c.HTTPWriteTimeout,
 	}
 
 	checkClientCertForReads := c.TLSCaFile != "" && !c.AllowUnauthenticatedReads

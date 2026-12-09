@@ -244,6 +244,34 @@ OPTIONS:
       to preexisting blobs in the cache. (default: 9223372036854775807)
       [$BAZEL_REMOTE_MAX_PROXY_BLOB_SIZE]
 
+   --disable_fsync If true, do not fsync blobs to disk before adding them to
+      the cache. This makes writes much faster, in particular on macOS, but
+      blobs written shortly before a power loss or kernel crash may be lost or
+      corrupted. (default: false) [$BAZEL_REMOTE_DISABLE_FSYNC]
+
+   --load_in_background If true, start serving requests before the existing
+      files in the cache dir have been loaded. Files that have not been loaded
+      yet are cache misses. Useful for large caches, which can take minutes to
+      load. (default: false) [$BAZEL_REMOTE_LOAD_IN_BACKGROUND]
+
+   --max_concurrent_disk_writes value The maximum number of blobs written to
+      disk at the same time. Lower values reduce filesystem lock contention
+      under high concurrency. 0 means the platform default (16 on macOS, 5000
+      elsewhere). (default: 0) [$BAZEL_REMOTE_MAX_CONCURRENT_DISK_WRITES]
+
+   --eviction_workers value The number of goroutines that remove evicted
+      files from disk. 0 means the platform default (4 on macOS, 1
+      elsewhere). (default: 0) [$BAZEL_REMOTE_EVICTION_WORKERS]
+
+   --idle_trim_target_percent value While there are few writes, evict items
+      until the cache is at most this percentage of --max_size, to leave room
+      for bursts of writes. 0 means the default (90), 100 disables it.
+      (default: 0) [$BAZEL_REMOTE_IDLE_TRIM_TARGET_PERCENT]
+
+   --http_idle_timeout value How long to keep idle HTTP keep-alive
+      connections open. 0 means the default (2m), a negative value disables
+      the timeout. (default: 2m) [$BAZEL_REMOTE_HTTP_IDLE_TIMEOUT]
+
    --num_uploaders value When using proxy backends, sets the number of
       Goroutines to process parallel uploads to backend. (default: 100)
       [$BAZEL_REMOTE_NUM_UPLOADERS]
@@ -466,11 +494,14 @@ OPTIONS:
 dir: path/to/cache-dir
 max_size: 100
 
-# If specified, write requests will be rejected when max_size_hard_limit is
-# reached. Clients can then decide which requests to retry. This setting can
-# be used to avoid running out of disk space when new blobs are uploaded faster
-# than old blobs can be evicted. A reasonable value might be 5% larger than
-# max_size. A higher limit might be needed when using a proxy backend.
+# Write requests will be rejected when max_size_hard_limit is reached.
+# Clients can then decide which requests to retry. This avoids running out
+# of disk space when new blobs are uploaded faster than old blobs can be
+# evicted. If not set (or <= 0), it is 5% (at least 64 MiB) larger than
+# max_size. A higher
+# limit might be needed when using a proxy backend. Before rejecting, writes
+# are delayed for up to 2s while more than 2% of max_size is waiting to be
+# removed from disk, so that removals can keep up.
 #
 # The max_size_hard_limit can be tuned by watching how the prometheus query
 # max_over_time(bazel_remote_disk_cache_size_bytes[$__interval]) varies
@@ -503,6 +534,34 @@ http_address: 0.0.0.0:8080
 # likely blob. Units can be one of: "s", "m", "h".
 #http_read_timeout: 15s
 #http_write_timeout: 20s
+
+# How long to keep idle HTTP keep-alive connections open (default 2m,
+# a negative value disables the timeout):
+#http_idle_timeout: 2m
+
+# Skip fsync when writing blobs. Much faster writes, in particular on
+# macOS, at the risk of losing recently written blobs on power loss:
+#disable_fsync: true
+
+# Serve requests while the existing cache files are loaded in the
+# background, instead of waiting for them (can take minutes for large
+# caches). Files that are not loaded yet are cache misses:
+#load_in_background: true
+
+# The maximum number of blobs written to disk at the same time (0 means
+# the platform default: 16 on macOS, 5000 elsewhere). Many concurrent
+# writes contend for filesystem locks, which makes them much slower:
+#max_concurrent_disk_writes: 16
+
+# The number of goroutines that remove evicted files (0 means the platform
+# default: 4 on macOS, 1 elsewhere). When the cache is full, every write
+# needs old files to be removed, so removals must keep up with writes:
+#eviction_workers: 4
+
+# While there are few writes, evict the least recently used items until
+# the cache is at most this percentage of max_size, so that bursts of
+# writes have room without waiting for removals (0 means 90, 100 disables):
+#idle_trim_target_percent: 90
 
 # Specify a certificate if you want to use HTTPS and gRPCs:
 #tls_cert_file: path/to/tls.cert

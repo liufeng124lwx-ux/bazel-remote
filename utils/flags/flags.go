@@ -54,9 +54,9 @@ func GetCliFlags() []cli.Flag {
 		&cli.Int64Flag{
 			Name:  "max_size_hard_limit",
 			Value: -1,
-			Usage: "If enabled, the maximum size of bazel-remote's disk cache including files queued " +
-				"for eviction in GiB, before bazel-remote will reject write requests. A reasonable " +
-				"value might be 5% larger than --max_size.",
+			Usage: "The maximum size of bazel-remote's disk cache including files queued " +
+				"for eviction in GiB, before bazel-remote will reject write requests. Values <= 0 " +
+				"mean 5% (at least 64 MiB) larger than --max_size.",
 			EnvVars: []string{"BAZEL_REMOTE_MAX_SIZE_HARD_LIMIT"},
 		},
 		&cli.StringFlag{
@@ -199,6 +199,46 @@ func GetCliFlags() []cli.Flag {
 			Usage:       "The maximum logical/uncompressed blob size that will be downloaded from proxies. Note that this limit is not applied to preexisting blobs in the cache.",
 			DefaultText: strconv.FormatInt(math.MaxInt64, 10),
 			EnvVars:     []string{"BAZEL_REMOTE_MAX_PROXY_BLOB_SIZE"},
+		},
+		&cli.BoolFlag{
+			Name: "disable_fsync",
+			Usage: "If true, do not fsync blobs to disk before adding them to the cache. This makes writes " +
+				"much faster, in particular on macOS, but blobs written shortly before a power loss or kernel " +
+				"crash may be lost or corrupted.",
+			EnvVars: []string{"BAZEL_REMOTE_DISABLE_FSYNC"},
+		},
+		&cli.BoolFlag{
+			Name: "load_in_background",
+			Usage: "If true, start serving requests before the existing files in the cache dir have been " +
+				"loaded. Files that have not been loaded yet are cache misses. Useful for large caches, " +
+				"which can take minutes to load.",
+			EnvVars: []string{"BAZEL_REMOTE_LOAD_IN_BACKGROUND"},
+		},
+		&cli.Int64Flag{
+			Name: "max_concurrent_disk_writes",
+			Usage: "The maximum number of blobs written to disk at the same time. Lower values reduce " +
+				"filesystem lock contention under high concurrency. 0 means the platform default " +
+				"(16 on macOS, 5000 elsewhere).",
+			EnvVars: []string{"BAZEL_REMOTE_MAX_CONCURRENT_DISK_WRITES"},
+		},
+		&cli.IntFlag{
+			Name: "eviction_workers",
+			Usage: "The number of goroutines that remove evicted files from disk. 0 means the platform " +
+				"default (4 on macOS, 1 elsewhere).",
+			EnvVars: []string{"BAZEL_REMOTE_EVICTION_WORKERS"},
+		},
+		&cli.IntFlag{
+			Name: "idle_trim_target_percent",
+			Usage: "While there are few writes, evict items until the cache is at most this percentage " +
+				"of --max_size, to leave room for bursts of writes. 0 means the default (90), 100 disables it.",
+			EnvVars: []string{"BAZEL_REMOTE_IDLE_TRIM_TARGET_PERCENT"},
+		},
+		&cli.DurationFlag{
+			Name:        "http_idle_timeout",
+			Value:       0,
+			Usage:       "How long to keep idle HTTP keep-alive connections open. 0 means the default (2m), a negative value disables the timeout.",
+			DefaultText: "2m",
+			EnvVars:     []string{"BAZEL_REMOTE_HTTP_IDLE_TIMEOUT"},
 		},
 		&cli.IntFlag{
 			Name:    "num_uploaders",

@@ -133,6 +133,12 @@ type Config struct {
 	LogTimezone                 string                    `yaml:"log_timezone"`
 	MaxBlobSize                 int64                     `yaml:"max_blob_size"`
 	MaxProxyBlobSize            int64                     `yaml:"max_proxy_blob_size"`
+	DisableFsync                bool                      `yaml:"disable_fsync"`
+	LoadInBackground            bool                      `yaml:"load_in_background"`
+	HTTPIdleTimeout             time.Duration             `yaml:"http_idle_timeout"`
+	MaxConcurrentDiskWrites     int64                     `yaml:"max_concurrent_disk_writes"`
+	EvictionWorkers             int                       `yaml:"eviction_workers"`
+	IdleTrimTargetPercent       int                       `yaml:"idle_trim_target_percent"`
 
 	// Fields that are created by combinations of the flags above.
 	ProxyBackend cache.Proxy
@@ -680,7 +686,7 @@ func get(ctx *cli.Context) (*Config, error) {
 		}
 	}
 
-	return newFromArgs(
+	c, err := newFromArgs(
 		ctx.String("dir"),
 		ctx.Int("max_size"),
 		ctx.String("storage_mode"),
@@ -717,4 +723,16 @@ func get(ctx *cli.Context) (*Config, error) {
 		ctx.Int64("max_blob_size"),
 		ctx.Int64("max_proxy_blob_size"),
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	c.DisableFsync = ctx.Bool("disable_fsync")
+	c.LoadInBackground = ctx.Bool("load_in_background")
+	c.HTTPIdleTimeout = ctx.Duration("http_idle_timeout")
+	c.MaxConcurrentDiskWrites = ctx.Int64("max_concurrent_disk_writes")
+	c.EvictionWorkers = ctx.Int("eviction_workers")
+	c.IdleTrimTargetPercent = ctx.Int("idle_trim_target_percent")
+
+	return c, nil
 }

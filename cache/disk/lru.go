@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 
 	"github.com/buchgr/bazel-remote/v2/cache"
@@ -37,26 +38,26 @@ type SizedLRU struct {
 	// cache below maxSize.
 	maxSize int64
 
-	// Channel containing evicted entries removed from ll, but not yet
-	// removed from the file system.
-	//
-	// The entries are wrapped in a slice to allow the queue to grow
-	// dynamically and not being limited by the channel's max size. Note
-	// that one single new large file can result in evicting thousands of
-	// small old files. And on high load, with many new files, the queue
-	// of evicting entries can grow very quickly.
-	//
-	// The channel will have capacity 1, so it can hold at most one slice
-	// of entry pointers at a time.
-	//
-	// The consumer of the channel does not need to acquire the diskCache.mu
-	// mutex.
+	// Evicted entries removed from ll, but not yet removed from the file
+	// system, protected by evictMu (not diskCache.mu). Note that one
+	// single new large file can result in evicting thousands of small
+	// old files. And on high load, with many new files, the queue of
+	// evicting entries can grow very quickly.
 	//
 	// The removal of evicted files asynchronously improves the latency for
 	// Put requests, by allowing them to start writing the file earlier.
 	// This also improves latency for other requests by not having to hold
 	// the diskCache.mu mutex during file system remove syscalls.
-	queuedEvictionsChan chan []*entry
+	evictMu          sync.Mutex
+	pendingEvictions []*entry
+
+	// Wakes up an eviction worker when there are pending evictions.
+	evictionWakeup chan struct{}
+
+	// Closed and replaced (under evictMu) whenever a batch of evicted
+	// files has been removed, to wake up writes that wait for the
+	// eviction backlog to shrink.
+	evictionProgress chan struct{}
 
 	onEvict EvictCallback
 
@@ -140,7 +141,8 @@ func NewSizedLRU(maxSize int64, onEvict EvictCallback, initialCapacity int) Size
 				1:    0,
 			},
 		}),
-		queuedEvictionsChan: make(chan []*entry, 1),
+		evictionWakeup:   make(chan struct{}, 1),
+		evictionProgress: make(chan struct{}),
 	}
 }
 
@@ -162,6 +164,53 @@ func (c *SizedLRU) RegisterMetrics() {
 	}
 }
 
+// addLoaded adds an item that was found on disk when loading the cache
+// directory. It is put at the back of the LRU list, ie it becomes the least
+// recently used item, so items must be added in order from most recently
+// used to least recently used. This allows requests to be served while
+// loading: items added by requests are always more recent than the files
+// that were already on disk.
+//
+// If the item is not added, it is queued for removal from disk. That
+// happens if there is no room left for it (every item in the cache is
+// more recent), or if the key is already present with another file
+// (a duplicate, or a newer file written by a request while loading).
+//
+// Returns true if the item was added to the index.
+// Note that diskCache.mu mutex must be held when invoking this method.
+func (c *SizedLRU) addLoaded(key string, value lruItem) bool {
+	if ee, ok := c.cache[key]; ok {
+		existing := ee.Value.(*entry).value
+		if existing.random == value.random && existing.legacy == value.legacy {
+			// This is the same file, it was committed by a request
+			// after the directory was scanned.
+			return false
+		}
+
+		c.appendEvictionToQueue(&entry{key, value})
+		return false
+	}
+
+	size := roundUp4k(value.sizeOnDisk)
+	if size > c.maxSize || c.currentSize+size > c.maxSize {
+		c.counterEvictedBytes.Add(float64(value.sizeOnDisk))
+		c.appendEvictionToQueue(&entry{key, value})
+		return false
+	}
+
+	c.cache[key] = c.ll.PushBack(&entry{key, value})
+	c.currentSize += size
+	c.uncompressedSize += roundUp4k(value.size)
+
+	return true
+}
+
+// finishLoading publishes aggregate metrics after loading existing files.
+// Note that diskCache.mu mutex must be held when invoking this method.
+func (c *SizedLRU) finishLoading() {
+	c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
+}
+
 // Add adds a (key, value) to the cache, evicting items as necessary.
 // Add returns false and does not add the item if the item size is
 // larger than the maximum size of the cache, or if the item cannot
@@ -171,15 +220,6 @@ func (c *SizedLRU) RegisterMetrics() {
 // BlockSize (4096) bytes, as an estimate of actual disk usage since
 // most linux filesystems default to 4kb blocks.
 func (c *SizedLRU) Add(key string, value lruItem) (ok bool) {
-	return c.add(key, value, true)
-}
-
-// addExisting adds an item during startup without updating per-item metrics.
-func (c *SizedLRU) addExisting(key string, value lruItem) (ok bool) {
-	return c.add(key, value, false)
-}
-
-func (c *SizedLRU) add(key string, value lruItem, updateMetrics bool) (ok bool) {
 
 	roundedUpSizeOnDisk := roundUp4k(value.sizeOnDisk)
 
@@ -205,9 +245,7 @@ func (c *SizedLRU) add(key string, value lruItem, updateMetrics bool) (ok bool) 
 		}
 		uncompressedSizeDelta = roundUp4k(value.size) - roundUp4k(ee.Value.(*entry).value.size)
 		c.ll.MoveToFront(ee)
-		if updateMetrics {
-			c.counterOverwrittenBytes.Add(float64(ee.Value.(*entry).value.sizeOnDisk))
-		}
+		c.counterOverwrittenBytes.Add(float64(ee.Value.(*entry).value.sizeOnDisk))
 
 		kv := ee.Value.(*entry)
 		kvCopy := &entry{kv.key, kv.value}
@@ -236,17 +274,10 @@ func (c *SizedLRU) add(key string, value lruItem, updateMetrics bool) (ok bool) 
 	c.currentSize += sizeDelta
 	c.uncompressedSize += uncompressedSizeDelta
 
-	if updateMetrics {
-		c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
-		c.summaryCacheItemBytes.Observe(float64(sizeDelta))
-	}
+	c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
+	c.summaryCacheItemBytes.Observe(float64(sizeDelta))
 
 	return true
-}
-
-// finishAddingExisting publishes aggregate metrics after startup loading.
-func (c *SizedLRU) finishAddingExisting() {
-	c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
 }
 
 // Get looks up a key in the cache. The lruItem is only valid if *list.Element is not nil.
@@ -437,40 +468,125 @@ func (c *SizedLRU) getTailItem() (string, lruItem, bool) {
 	return "", lruItem{}, false
 }
 
+// trimTo evicts least recently used items until the cache size is at most
+// target bytes, or until maxBytes have been evicted. Returns the number of
+// bytes evicted.
+// Note that diskCache.mu mutex must be held when invoking this method.
+func (c *SizedLRU) trimTo(target int64, maxBytes int64) int64 {
+	var evicted int64
+	for c.currentSize > target && evicted < maxBytes {
+		ele := c.ll.Back()
+		if ele == nil {
+			break
+		}
+		size := roundUp4k(ele.Value.(*entry).value.sizeOnDisk)
+		c.removeElement(ele)
+		evicted += size
+	}
+	if evicted > 0 {
+		c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
+	}
+	return evicted
+}
+
 // Append an entry to the eviction queue. The entry must have been removed
 // from SizedLRU.ll before being sent to this method.
 //
-// The diskCache.mu mutex should be held when invoking this method (to prevent
-// queuedEvictionsChan from potentially becoming full and blocking calls).
+// The diskCache.mu mutex should be held when invoking this method.
 func (c *SizedLRU) appendEvictionToQueue(e *entry) {
 	c.queuedEvictionsSize.Add(e.value.sizeOnDisk)
 
+	c.evictMu.Lock()
+	c.pendingEvictions = append(c.pendingEvictions, e)
+	c.evictMu.Unlock()
+
+	c.wakeEvictionWorker()
+}
+
+func (c *SizedLRU) wakeEvictionWorker() {
 	select {
-	case queuedEvictions := <-c.queuedEvictionsChan:
-		c.queuedEvictionsChan <- append(queuedEvictions, e)
-	default:
-		c.queuedEvictionsChan <- []*entry{e}
+	case c.evictionWakeup <- struct{}{}:
+	default: // A wakeup is already pending.
 	}
 }
 
-// Block waiting for a slice of evicted entries and then remove them from
-// file system. Note that the slice could conceivably contain millions of
-// entries in am overload situation. Note that this method may be invoked
-// without holding the diskCache.mu mutex.
-func (c *SizedLRU) performQueuedEvictions() {
+// numQueuedEvictions returns the number of entries waiting to be removed.
+func (c *SizedLRU) numQueuedEvictions() int {
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
+	return len(c.pendingEvictions)
+}
 
-	sliceOfEntries := <-c.queuedEvictionsChan
+// takeEvictions removes up to max entries from the front of the eviction
+// queue (all of them if max <= 0), and returns them along with the number
+// of entries left in the queue.
+func (c *SizedLRU) takeEvictions(max int) ([]*entry, int) {
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
 
-	for _, kv := range sliceOfEntries {
+	n := len(c.pendingEvictions)
+	if max > 0 && n > max {
+		n = max
+	}
+	batch := c.pendingEvictions[:n:n]
+	c.pendingEvictions = c.pendingEvictions[n:]
+	if len(c.pendingEvictions) == 0 {
+		c.pendingEvictions = nil // Release the underlying array.
+	}
+	return batch, len(c.pendingEvictions)
+}
+
+// evictionProgressChan returns a channel that is closed the next time
+// evicted files have been removed.
+func (c *SizedLRU) evictionProgressChan() <-chan struct{} {
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
+	return c.evictionProgress
+}
+
+func (c *SizedLRU) signalEvictionProgress() {
+	c.evictMu.Lock()
+	close(c.evictionProgress)
+	c.evictionProgress = make(chan struct{})
+	c.evictMu.Unlock()
+}
+
+func (c *SizedLRU) removeEvictedFiles(entries []*entry) {
+	for _, kv := range entries {
 		c.onEvict(kv.key, kv.value)
 		c.queuedEvictionsSize.Add(-kv.value.sizeOnDisk)
 	}
+	if len(entries) > 0 {
+		c.signalEvictionProgress()
+	}
 }
 
+// Remove all evicted files that are currently queued from the file system.
 // Note that this method may be invoked without holding the diskCache.mu mutex.
+func (c *SizedLRU) performQueuedEvictions() {
+	entries, _ := c.takeEvictions(0)
+	c.removeEvictedFiles(entries)
+}
+
+// The number of evicted files an eviction worker removes before checking
+// for more work, which lets several workers share a large backlog.
+const evictionBatchSize = 256
+
+// Remove evicted files from the file system, forever. Several workers can
+// run concurrently. Note that this method may be invoked without holding
+// the diskCache.mu mutex.
 func (c *SizedLRU) performQueuedEvictionsContinuously() {
 	for {
-		c.performQueuedEvictions()
+		batch, remaining := c.takeEvictions(evictionBatchSize)
+		if len(batch) == 0 {
+			<-c.evictionWakeup
+			continue
+		}
+		if remaining > 0 {
+			// Let another worker help with the rest.
+			c.wakeEvictionWorker()
+		}
+		c.removeEvictedFiles(batch)
 	}
 }
 

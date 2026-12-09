@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1541,7 +1540,7 @@ func (r *DelayedReader) Read(p []byte) (n int, err error) {
 	return r.Reader.Read(p)
 }
 
-// Verifies that Put operations are throttled to 5000 concurrent operations (3000 on mac).
+// Verifies that Put operations are throttled to the configured number of concurrent disk writes.
 func TestPutRequestThrottling(t *testing.T) {
 	t.Parallel()
 
@@ -1551,10 +1550,7 @@ func TestPutRequestThrottling(t *testing.T) {
 	cacheDir := tempDir(t)
 	defer func() { _ = os.RemoveAll(cacheDir) }()
 
-	numberOfExpectedConcurrentOperations := 5000
-	if runtime.GOOS == "darwin" {
-		numberOfExpectedConcurrentOperations = 3000
-	}
+	const numberOfExpectedConcurrentOperations = 200
 
 	const numberOfAdditionalOperations = 77 // arbitrarily chosen
 	numberOfOperations := numberOfExpectedConcurrentOperations + numberOfAdditionalOperations
@@ -1574,10 +1570,14 @@ func TestPutRequestThrottling(t *testing.T) {
 		WithAccessLogger(testutils.NewSilentLogger()),
 		WithStorageMode("uncompressed"), // Predictable sizes for exact fit.
 		WithMaxSizeHardLimit(maxSizeHardLimit),
+		WithDiskWriteConcurrency(numberOfExpectedConcurrentOperations),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Read the blobs while holding the semaphore, like large blobs are.
+	testCache.(*diskCache).maxBufferedBlobSize = 0
 
 	readEvents := make(chan struct{}, numberOfOperations)
 	allowProceed := make(chan struct{}, numberOfOperations)
@@ -1676,7 +1676,7 @@ func (p fakeProxy) Contains(ctx context.Context, kind cache.EntryKind, hash stri
 	return isFound, size
 }
 
-// Verifies that proxy downloads for Get operations are throttled to 5000 concurrent operations (3000 on mac).
+// Verifies that proxy downloads for Get operations are throttled to the configured number of concurrent disk writes.
 func TestProxiedGetRequestThrottling(t *testing.T) {
 	t.Parallel()
 
@@ -1686,10 +1686,7 @@ func TestProxiedGetRequestThrottling(t *testing.T) {
 	cacheDir := tempDir(t)
 	defer func() { _ = os.RemoveAll(cacheDir) }()
 
-	numberOfExpectedConcurrentOperations := 5000
-	if runtime.GOOS == "darwin" {
-		numberOfExpectedConcurrentOperations = 3000
-	}
+	const numberOfExpectedConcurrentOperations = 200
 
 	const numberOfAdditionalOperations = 77 // arbitrarily chosen
 	numberOfOperations := numberOfExpectedConcurrentOperations + numberOfAdditionalOperations
@@ -1718,6 +1715,7 @@ func TestProxiedGetRequestThrottling(t *testing.T) {
 		WithAccessLogger(testutils.NewSilentLogger()),
 		WithStorageMode("uncompressed"), // Predictable sizes for exact fit.
 		WithMaxSizeHardLimit(maxSizeHardLimit),
+		WithDiskWriteConcurrency(numberOfExpectedConcurrentOperations),
 	)
 	if err != nil {
 		t.Fatal(err)

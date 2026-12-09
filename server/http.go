@@ -74,7 +74,8 @@ func NewHTTPCache(cache disk.Cache, accessLogger cache.Logger, errorLogger cache
 
 	_, _, numItems, _ := cache.Stats()
 
-	errorLogger.Printf("Loaded %d existing disk cache items.", numItems)
+	// With load_in_background, more items may still be loading.
+	errorLogger.Printf("Disk cache currently holds %d items.", numItems)
 
 	hc := &httpCache{
 		cache:                    cache,

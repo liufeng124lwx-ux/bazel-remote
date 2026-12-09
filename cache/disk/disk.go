@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buchgr/bazel-remote/v2/cache"
@@ -22,7 +23,7 @@ import (
 	"github.com/buchgr/bazel-remote/v2/cache/disk/zstdimpl"
 	"github.com/buchgr/bazel-remote/v2/utils/annotate"
 	"github.com/buchgr/bazel-remote/v2/utils/sha256verifier"
-	"github.com/buchgr/bazel-remote/v2/utils/tempfile"
+	tempfilepkg "github.com/buchgr/bazel-remote/v2/utils/tempfile"
 	"github.com/buchgr/bazel-remote/v2/utils/validate"
 
 	"github.com/djherbis/atime"
@@ -35,7 +36,7 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-var tfc = tempfile.NewCreator()
+var tfc = tempfilepkg.NewCreator()
 
 var emptyZstdBlob = []byte{40, 181, 47, 253, 32, 0, 1, 0, 0}
 
@@ -80,12 +81,47 @@ type diskCache struct {
 	accessLogger     *log.Logger
 	containsQueue    chan proxyCheck
 
+	// If false, skip fsync when writing blobs. Cache entries can always
+	// be regenerated, and fsync is slow on macOS where Go implements
+	// it with F_FULLFSYNC.
+	fsync bool
+
+	// When this process started. Tempfiles older than this were left
+	// behind by an earlier process.
+	startTime time.Time
+
+	numIgnoredFiles     atomic.Int64
+	numRemovedTempfiles atomic.Int64
+
+	// Writes wait (for a while) when more than this many bytes of evicted
+	// files are waiting to be removed, so removals can keep up.
+	evictionBacklogLimit int64
+
+	// The cache size to trim to when idle, see WithIdleTrimTargetPercent.
+	// 0 means no trimming.
+	idleTrimTarget int64
+
+	// The number of Put requests so far, used to detect idle periods.
+	numPuts atomic.Int64
+
+	// The longest time a write waits for the eviction backlog to shrink,
+	// see waitForEvictionBacklog.
+	maxBackpressureWait time.Duration
+
+	counterBackpressureWaits prometheus.Counter
+
 	// Limit the number of simultaneous file removals and filesystem write
 	// operations (apart from atime updates, which we hope are fast).
 	// When acquiring both the "diskWaitSem" semaphore and the "mu" mutex,
 	// the "diskWaitSem" must be acquired before "mu" in order to avoid
 	// potential deadlocks.
 	diskWaitSem *semaphore.Weighted
+
+	// Blobs up to this size are read from clients before acquiring
+	// diskWaitSem. bufferSem limits the memory used for them, weighted
+	// by blob size.
+	maxBufferedBlobSize int64
+	bufferSem           *semaphore.Weighted
 
 	mu  sync.Mutex
 	lru SizedLRU
@@ -95,6 +131,96 @@ type diskCache struct {
 
 const sha256HashStrSize = sha256.Size * 2 // Two hex characters per byte.
 const emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// Blobs up to this size are read from clients before waiting for the disk.
+const defaultMaxBufferedBlobSize = 4 * 1024 * 1024
+
+// The maximum memory used for such blobs at any time.
+const maxBufferedBytes = 512 * 1024 * 1024
+
+// The longest time a write waits for the eviction backlog to shrink. This
+// should be well below client timeouts (eg ccache's 10s data-timeout). If
+// the backlog is still large after this, the write proceeds and the
+// max_size_hard_limit check decides.
+const defaultMaxBackpressureWait = 2 * time.Second
+
+// waitForEvictionBacklog delays a write while many evicted files are
+// waiting to be removed. When the cache is full, every write needs files
+// to be removed, and without this, writes can outpace removals so that
+// disk usage grows far beyond the max cache size.
+func (c *diskCache) waitForEvictionBacklog(ctx context.Context) error {
+	if c.evictionBacklogLimit <= 0 {
+		return nil
+	}
+
+	var timer *time.Timer
+	for {
+		// Get the channel before checking, to not miss a wakeup.
+		progress := c.lru.evictionProgressChan()
+		if c.lru.queuedEvictionsSize.Load() <= c.evictionBacklogLimit {
+			return nil
+		}
+
+		if timer == nil {
+			c.counterBackpressureWaits.Inc()
+			timer = time.NewTimer(c.maxBackpressureWait)
+			defer timer.Stop()
+		}
+
+		select {
+		case <-progress:
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return errWaitCancelled(ctx.Err())
+		}
+	}
+}
+
+// How often to check if the cache is idle and should be trimmed, and how
+// many Put requests in one such period still count as idle.
+const idleTrimInterval = time.Second
+const idleMaxPuts = 20
+
+// trimWhenIdle evicts the least recently used items while there are few
+// writes, until the cache size is at most c.idleTrimTarget. This moves
+// removals to quiet periods, and leaves room for bursts of writes.
+func (c *diskCache) trimWhenIdle() {
+	ticker := time.NewTicker(idleTrimInterval)
+	defer ticker.Stop()
+
+	lastPuts := c.numPuts.Load()
+	for range ticker.C {
+		c.trimIfIdle(&lastPuts)
+	}
+}
+
+// trimIfIdle performs one step of trimWhenIdle: if there were few Put
+// requests since *lastPuts and no evicted files are waiting to be removed,
+// evict up to 1% of the max size. Returns the number of bytes evicted.
+func (c *diskCache) trimIfIdle(lastPuts *int64) int64 {
+	puts := c.numPuts.Load()
+	recentPuts := puts - *lastPuts
+	*lastPuts = puts
+
+	if recentPuts > idleMaxPuts || c.lru.numQueuedEvictions() > 0 {
+		return 0
+	}
+
+	// Trim in steps of 1% of the max size, so that a burst of writes
+	// after an idle period does not compete with a big backlog of
+	// removals.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lru.trimTo(c.idleTrimTarget, max(c.lru.MaxSize()/100, BlockSize))
+}
+
+func errWaitCancelled(err error) *cache.Error {
+	return &cache.Error{
+		Code: http.StatusServiceUnavailable,
+		Text: "Request cancelled while waiting: " + err.Error(),
+	}
+}
 
 func internalErr(err error) *cache.Error {
 	return &cache.Error{
@@ -115,6 +241,13 @@ func (c *diskCache) RegisterMetrics() {
 	c.lru.RegisterMetrics()
 
 	prometheus.MustRegister(c.gaugeCacheAge)
+	prometheus.MustRegister(c.counterBackpressureWaits)
+	prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "bazel_remote_disk_cache_eviction_backlog_bytes",
+		Help: "The number of bytes of evicted files that are waiting to be removed from disk.",
+	}, func() float64 {
+		return float64(c.lru.queuedEvictionsSize.Load())
+	}))
 
 	// Update the cache age metric on a static interval
 	// Note: this could be modeled as a GuageFunc that updates as needed
@@ -194,8 +327,8 @@ func (c *diskCache) getElementPath(key string, value lruItem) string {
 
 func (c *diskCache) removeFile(f string) {
 	err := os.Remove(f)
-	if err != nil {
-		log.Printf("ERROR: failed to remove evicted cache file: %s", f)
+	if err != nil && !os.IsNotExist(err) {
+		log.Printf("ERROR: failed to remove evicted cache file: %s: %v", f, err)
 	}
 }
 
@@ -260,13 +393,39 @@ func (c *diskCache) Put(ctx context.Context, kind cache.EntryKind, hash string, 
 		return nil
 	}
 
+	// Read small blobs from the client before waiting for the disk, so
+	// that slow clients do not hold on to diskWaitSem while sending data.
+	if size > 0 && size <= c.maxBufferedBlobSize {
+		if err := c.bufferSem.Acquire(ctx, size); err != nil {
+			return errWaitCancelled(err)
+		}
+		defer c.bufferSem.Release(size)
+
+		buf := make([]byte, size)
+		n, err := io.ReadFull(r, buf)
+		if err == io.ErrUnexpectedEOF || err == io.EOF {
+			return badReqErr("sizes don't match. Expected %d, found %d", size, n)
+		}
+		if err != nil {
+			return internalErr(annotate.Err(ctx, "Failed to read blob from client", err))
+		}
+
+		// Keep reading from r afterwards, to detect too much data.
+		r = io.MultiReader(bytes.NewReader(buf), r)
+	}
+
+	c.numPuts.Add(1)
+
+	if err := c.waitForEvictionBacklog(ctx); err != nil {
+		return err
+	}
+
 	// Put requests are processed using blocking file syscalls, which
 	// consume one operating system thread per request. We throttle
 	// these requests with a semaphore to avoid creating too many
-	// operating system threads.
-	if err := c.diskWaitSem.Acquire(context.Background(), 1); err != nil {
-		log.Printf("ERROR: failed to acquire semaphore: %v", err)
-		return internalErr(err)
+	// operating system threads, and contention for filesystem locks.
+	if err := c.diskWaitSem.Acquire(ctx, 1); err != nil {
+		return errWaitCancelled(err)
 	}
 	defer c.diskWaitSem.Release(1)
 
@@ -368,7 +527,7 @@ func (c *diskCache) writeAndCloseFile(ctx context.Context, r io.Reader, kind cac
 	var sizeOnDisk int64
 
 	if kind == cache.CAS && c.storageMode != casblob.Identity {
-		sizeOnDisk, err = casblob.WriteAndClose(c.zstd, r, f, c.storageMode, hash, size)
+		sizeOnDisk, err = casblob.WriteAndCloseWithSync(c.zstd, r, f, c.storageMode, hash, size, c.fsync)
 		if err != nil {
 			return -1, annotate.Err(ctx, "Failed to write compressed CAS blob to disk", err)
 		}
@@ -391,9 +550,11 @@ func (c *diskCache) writeAndCloseFile(ctx context.Context, r io.Reader, kind cac
 			"sizes don't match. Expected %d, found %d", size, sizeOnDisk)
 	}
 
-	err = f.Sync()
-	if err != nil {
-		return -1, fmt.Errorf("failed to sync file to disk: %w", err)
+	if c.fsync {
+		err = f.Sync()
+		if err != nil {
+			return -1, fmt.Errorf("failed to sync file to disk: %w", err)
+		}
 	}
 
 	// This closes f, whether it is f itself or a verifier wrapping it.
@@ -410,6 +571,25 @@ func (c *diskCache) writeAndCloseFile(ctx context.Context, r io.Reader, kind cac
 func (c *diskCache) commit(key string, legacy bool, tempfile string, reservedSize int64, logicalSize int64, sizeOnDisk int64, random string) (unreserve bool, removeTempfile bool, err error) {
 	unreserve = reservedSize > 0
 	removeTempfile = true
+
+	// Move the complete file to its final name, which is the name that
+	// the LRU index will refer to. tempfile.Create made sure that no
+	// file with this name existed.
+	finalPath := tempfilepkg.FinalName(tempfile)
+	err = os.Rename(tempfile, finalPath)
+	if err != nil {
+		log.Printf("ERROR: failed to rename %q to %q: %v", tempfile, finalPath, err)
+		return unreserve, removeTempfile, err
+	}
+	// From now on there is no tempfile, only the final file, which we
+	// must remove ourselves if we fail to add it to the index.
+	removeTempfile = false
+	added := false
+	defer func() {
+		if !added {
+			_ = os.Remove(finalPath)
+		}
+	}()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -437,7 +617,7 @@ func (c *diskCache) commit(key string, legacy bool, tempfile string, reservedSiz
 		return unreserve, removeTempfile, err
 	}
 
-	removeTempfile = false
+	added = true
 
 	// Commit successful if we made it this far! \o/
 	return unreserve, removeTempfile, nil
@@ -737,7 +917,7 @@ func (c *diskCache) get(ctx context.Context, kind cache.EntryKind, hash string, 
 			_ = tf.Close()
 			break
 		}
-		sizeOnDisk, err = casblob.WriteAndClose(c.zstd, dec, tf, c.storageMode, hash, foundSize)
+		sizeOnDisk, err = casblob.WriteAndCloseWithSync(c.zstd, dec, tf, c.storageMode, hash, foundSize, c.fsync)
 		_ = dec.Close()
 		// Failing to read from the proxy backend is an I/O error, not bad input.
 		err = cmp.Or(src.err, err)

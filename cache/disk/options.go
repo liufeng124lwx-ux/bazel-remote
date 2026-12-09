@@ -17,6 +17,12 @@ type CacheConfig struct {
 	diskCache        *diskCache        // Assumed to be non-nil.
 	metrics          *metricsDecorator // May be nil.
 	maxSizeHardLimit int64
+	loadInBackground bool
+
+	diskWriteConcurrency int64
+
+	evictionWorkers       int
+	idleTrimTargetPercent int
 }
 
 func WithStorageMode(mode string) Option {
@@ -114,6 +120,61 @@ func WithEndpointMetrics() Option {
 func WithMaxSizeHardLimit(maxSizeHardLimit int64) Option {
 	return func(cc *CacheConfig) error {
 		cc.maxSizeHardLimit = maxSizeHardLimit
+		return nil
+	}
+}
+
+// WithFsync controls whether blobs are synced to disk (fsync) before they
+// are added to the cache. The default is true. Disabling it can speed up
+// writes considerably, in particular on macOS where Go implements fsync
+// with F_FULLFSYNC. Without fsync, blobs written shortly before a power
+// loss or kernel crash may be lost or corrupted. A crash of bazel-remote
+// itself does not lose data either way.
+func WithFsync(fsync bool) Option {
+	return func(c *CacheConfig) error {
+		c.diskCache.fsync = fsync
+		return nil
+	}
+}
+
+// WithLoadInBackground makes New return before the existing files in the
+// cache directory have been added to the index. Requests are served
+// meanwhile, and files that have not been loaded yet are cache misses.
+func WithLoadInBackground(background bool) Option {
+	return func(c *CacheConfig) error {
+		c.loadInBackground = background
+		return nil
+	}
+}
+
+// WithDiskWriteConcurrency limits the number of blobs that are written to
+// disk at the same time. Values <= 0 mean a platform specific default.
+func WithDiskWriteConcurrency(n int64) Option {
+	return func(c *CacheConfig) error {
+		c.diskWriteConcurrency = n
+		return nil
+	}
+}
+
+// WithEvictionWorkers sets the number of goroutines that remove evicted
+// files. Values <= 0 mean a platform specific default.
+func WithEvictionWorkers(n int) Option {
+	return func(c *CacheConfig) error {
+		c.evictionWorkers = n
+		return nil
+	}
+}
+
+// WithIdleTrimTargetPercent makes the cache evict items while it is idle,
+// until its size is at most this percentage of the max size. This leaves
+// room for bursts of writes that then do not need to wait for evictions.
+// 0 means the default (90), 100 disables trimming.
+func WithIdleTrimTargetPercent(percent int) Option {
+	return func(c *CacheConfig) error {
+		if percent < 0 || percent > 100 {
+			return fmt.Errorf("invalid idle trim target percentage: %d", percent)
+		}
+		c.idleTrimTargetPercent = percent
 		return nil
 	}
 }

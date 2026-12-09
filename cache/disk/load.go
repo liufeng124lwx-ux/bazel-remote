@@ -18,6 +18,7 @@ import (
 	"github.com/buchgr/bazel-remote/v2/cache"
 	"github.com/buchgr/bazel-remote/v2/cache/disk/casblob"
 	"github.com/buchgr/bazel-remote/v2/cache/disk/zstdimpl"
+	"github.com/buchgr/bazel-remote/v2/utils/tempfile"
 	"github.com/buchgr/bazel-remote/v2/utils/validate"
 
 	"github.com/djherbis/atime"
@@ -44,23 +45,6 @@ func New(dir string, maxSizeBytes int64, opts ...Option) (Cache, error) {
 		return nil, err
 	}
 
-	// Go defaults to a limit of 10,000 operating system threads. Going
-	// over that limit would result in a crash and therefore we use a
-	// semaphore to throttle amount of concurrently running blocking
-	// file syscalls. A semaphore weight of 5,000 should give plenty of
-	// margin. The weight should not be set too low because the
-	// average latency could increase if a few slow clients could block
-	// all other clients.
-	semaphoreWeight := int64(5000)
-
-	if runtime.GOOS == "darwin" {
-		// Mac seems to fail to create os threads when removing
-		// lots of files, so allow fewer than linux.
-		semaphoreWeight = 3000
-	}
-
-	log.Printf("Limiting concurrent disk waiting requests to %d\n", semaphoreWeight)
-
 	zi, err := zstdimpl.Get("go")
 	if err != nil {
 		return nil, err
@@ -74,12 +58,17 @@ func New(dir string, maxSizeBytes int64, opts ...Option) (Cache, error) {
 		zstd:             zi,
 		maxBlobSize:      math.MaxInt64,
 		maxProxyBlobSize: math.MaxInt64,
+		fsync:            true,
+		startTime:        time.Now(),
 
-		// Acquire 1 of these before starting filesystem writes/deletes, or
-		// reject filesystem writes upon failure (since this will create a
-		// new OS thread and we don't want to hit Go's default 10,000 OS
-		// thread limit.
-		diskWaitSem: semaphore.NewWeighted(semaphoreWeight),
+		maxBufferedBlobSize: defaultMaxBufferedBlobSize,
+		bufferSem:           semaphore.NewWeighted(maxBufferedBytes),
+		maxBackpressureWait: defaultMaxBackpressureWait,
+
+		counterBackpressureWaits: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "bazel_remote_disk_cache_backpressure_waits_total",
+			Help: "The number of writes that waited for evicted files to be removed from disk.",
+		}),
 
 		gaugeCacheAge: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "bazel_remote_disk_cache_longest_item_idle_time_seconds",
@@ -96,6 +85,21 @@ func New(dir string, maxSizeBytes int64, opts ...Option) (Cache, error) {
 			return nil, err
 		}
 	}
+
+	// Acquire 1 of these before starting filesystem writes, or reject
+	// filesystem writes upon failure. Each blocking file syscall uses an
+	// OS thread, and Go crashes if it needs more than 10,000 of them.
+	// But limiting the concurrency much further makes writes faster:
+	// many concurrent file creations contend for filesystem locks. On
+	// APFS, 1000 concurrent clients got ~10x the throughput with a limit
+	// of 16 compared to 3000. Small blobs are read from the client before
+	// acquiring the semaphore, so slow clients do not hold on to it.
+	diskWriteConcurrency := cc.diskWriteConcurrency
+	if diskWriteConcurrency <= 0 {
+		diskWriteConcurrency = defaultDiskWriteConcurrency()
+	}
+	c.diskWaitSem = semaphore.NewWeighted(diskWriteConcurrency)
+	log.Printf("Limiting concurrent disk writes to %d\n", diskWriteConcurrency)
 
 	// Create the directory structure.
 	hexLetters := []byte("0123456789abcdef")
@@ -121,9 +125,32 @@ func New(dir string, maxSizeBytes int64, opts ...Option) (Cache, error) {
 	if err != nil {
 		return nil, fmt.Errorf("attempting to migrate the old directory structure failed: %w", err)
 	}
-	err = c.loadExistingFiles(maxSizeBytes, cc)
-	if err != nil {
-		return nil, fmt.Errorf("loading of existing cache entries failed due to error: %w", err)
+	if !c.fsync {
+		log.Println("fsync of cache blobs: disabled")
+	}
+
+	c.initLRU(maxSizeBytes, cc)
+
+	if cc.loadInBackground {
+		log.Println("Loading existing cache files in the background, " +
+			"they will be cache misses until they are loaded.")
+		go func() {
+			err := c.loadExistingFiles(false)
+			c.startIdleTrimming()
+			if err != nil {
+				// The files that were not loaded are not tracked by
+				// the index, and are not evicted. But the cache still
+				// works, which is better than not starting at all.
+				log.Printf("ERROR: loading of existing cache entries failed, "+
+					"files that were not loaded will not be served or evicted: %v", err)
+			}
+		}()
+	} else {
+		err = c.loadExistingFiles(true)
+		if err != nil {
+			return nil, fmt.Errorf("loading of existing cache entries failed due to error: %w", err)
+		}
+		c.startIdleTrimming()
 	}
 
 	if cc.metrics == nil {
@@ -416,6 +443,7 @@ func (c *diskCache) scanDir() (scanResult, error) {
 				} else if strings.HasPrefix(d, "raw.v2/") {
 					lookupKeyPrefix = "raw/"
 				} else {
+					// Not reached: only these directories are sent.
 					return fmt.Errorf("unrecognised directory in cache dir: %q", dirName)
 				}
 
@@ -432,26 +460,41 @@ func (c *diskCache) scanDir() (scanResult, error) {
 				n := 0 // The number of items to return for this dir.
 				for _, de := range des {
 					name := de.Name()
+					filePath := path.Join(dirName, name)
 
 					if de.IsDir() {
-						if de.Name() == lostAndFound {
-							continue
+						if name != lostAndFound {
+							c.ignoreFile(filePath, "unexpected directory")
 						}
+						continue
+					}
 
-						return fmt.Errorf("unexpected directory: %q", path.Join(dirName, name))
+					if strings.ToLower(name) == lowercaseDSStoreFile {
+						continue
 					}
 
 					info, err := de.Info()
 					if err != nil {
-						return fmt.Errorf("failed to get file info for %q: %w", path.Join(dirName, name), err)
+						if !os.IsNotExist(err) {
+							c.ignoreFile(filePath, fmt.Sprintf("failed to get file info: %v", err))
+						}
+						continue
 					}
 
-					fields := strings.Split(name, "/")
-					file := fields[len(fields)-1]
+					if strings.HasSuffix(name, tempfile.Suffix) {
+						c.removeStaleTempfile(filePath, info)
+						continue
+					}
 
-					sm := re.FindStringSubmatch(file)
-					if len(sm) != 5 {
-						return fmt.Errorf("unrecognized file: %q", path.Join(dirName, name))
+					if !info.Mode().IsRegular() {
+						c.ignoreFile(filePath, "not a regular file")
+						continue
+					}
+
+					sm := re.FindStringSubmatch(name)
+					if len(sm) != 5 || len(sm[3]) == 0 {
+						c.ignoreFile(filePath, "unrecognized file name")
+						continue
 					}
 
 					hash := sm[1]
@@ -466,16 +509,12 @@ func (c *diskCache) scanDir() (scanResult, error) {
 					if len(sm[2]) > 0 {
 						item[n].size, err = strconv.ParseInt(sm[2], 10, 64)
 						if err != nil {
-							return fmt.Errorf("failed to parse int from %q in file %q: %w",
-								sm[2], path.Join(dirName, name), err)
+							c.ignoreFile(filePath, fmt.Sprintf("failed to parse size: %v", err))
+							continue
 						}
 					}
 
 					item[n].random = sm[3]
-					if len(item[n].random) == 0 {
-						return fmt.Errorf("unrecognized file (no random string): %q", path.Join(dirName, name))
-					}
-
 					item[n].legacy = sm[4] == ".v1"
 
 					metadata[n].ts = atime.Get(info)
@@ -503,20 +542,16 @@ func (c *diskCache) scanDir() (scanResult, error) {
 	for _, de := range des {
 		name := de.Name()
 
-		if !de.IsDir() {
-			if strings.ToLower(name) == lowercaseDSStoreFile {
-				continue
-			}
-
-			return scanResult{}, fmt.Errorf("unexpected file: %s", name)
-		}
-
-		if name == lostAndFound {
+		if name == lostAndFound || strings.ToLower(name) == lowercaseDSStoreFile {
 			continue
 		}
 
-		if name != "ac.v2" && name != "cas.v2" && name != "raw.v2" {
-			return scanResult{}, fmt.Errorf("unexpected dir: %s", name)
+		if !de.IsDir() || (name != "ac.v2" && name != "cas.v2" && name != "raw.v2") {
+			// For example files created by macOS (.Spotlight-V100,
+			// .fseventsd, ._* files) if the cache dir is the root of
+			// a volume. They are not ours, leave them alone.
+			c.ignoreFile(path.Join(c.dir, name), "unexpected entry in cache dir")
+			continue
 		}
 
 		dir := path.Join(c.dir, name)
@@ -530,20 +565,13 @@ func (c *diskCache) scanDir() (scanResult, error) {
 
 			dirPath := path.Join(name, name2)
 
-			if !de2.IsDir() {
-				if strings.ToLower(name2) == lowercaseDSStoreFile {
-					continue
-				}
-
-				return scanResult{}, fmt.Errorf("unexpected file: %s", dirPath)
-			}
-
-			if name2 == lostAndFound {
+			if name2 == lostAndFound || strings.ToLower(name2) == lowercaseDSStoreFile {
 				continue
 			}
 
-			if !dre.MatchString(name2) {
-				return scanResult{}, fmt.Errorf("unexpected dir: %s", dirPath)
+			if !de2.IsDir() || !dre.MatchString(name2) {
+				c.ignoreFile(path.Join(c.dir, dirPath), "unexpected entry in cache dir")
+				continue
 			}
 
 			dc <- dirPath
@@ -565,21 +593,41 @@ func (c *diskCache) scanDir() (scanResult, error) {
 	return finalScanResult, nil
 }
 
-// loadExistingFiles lists all files in the cache directory, and adds them to the
-// LRU index so that they can be served. Files are sorted by access time first,
-// so that the eviction behavior is preserved across server restarts.
-func (c *diskCache) loadExistingFiles(maxSizeBytes int64, cc CacheConfig) error {
-	log.Printf("Loading existing files in %s.\n", c.dir)
+// Log about the first few files in the cache dir that are ignored, and count
+// all of them.
+const maxIgnoredFileLogs = 20
 
-	result, err := c.scanDir()
-	if err != nil {
-		log.Printf("Failed to scan cache dir: %s", err.Error())
-		return err
+func (c *diskCache) ignoreFile(filePath string, reason string) {
+	n := c.numIgnoredFiles.Add(1)
+	if n <= maxIgnoredFileLogs {
+		log.Printf("Warning: ignoring %q in cache dir: %s", filePath, reason)
+	}
+	if n == maxIgnoredFileLogs {
+		log.Printf("Warning: not logging about more ignored files")
+	}
+}
+
+// removeStaleTempfile removes a tempfile that was left behind by a previous
+// bazel-remote process, eg because it was killed while writing the file.
+// Tempfiles of the current process are left alone, they can exist if the
+// cache dir is scanned while serving requests.
+func (c *diskCache) removeStaleTempfile(filePath string, info os.FileInfo) {
+	if !info.ModTime().Before(c.startTime) {
+		return
 	}
 
-	log.Println("Sorting cache files by atime.")
-	sort.Sort(result)
+	err := os.Remove(filePath)
+	if err != nil && !os.IsNotExist(err) {
+		log.Printf("Warning: failed to remove stale tempfile %q: %v", filePath, err)
+		return
+	}
 
+	c.numRemovedTempfiles.Add(1)
+}
+
+// initLRU sets up an empty LRU index, which must be done before files are
+// loaded and before requests are served.
+func (c *diskCache) initLRU(maxSizeBytes int64, cc CacheConfig) {
 	// The eviction callback deletes the file from disk.
 	// This function is only called while the lock is not held
 	// by the current goroutine.
@@ -588,17 +636,31 @@ func (c *diskCache) loadExistingFiles(maxSizeBytes int64, cc CacheConfig) error 
 		c.removeFile(f)
 	}
 
-	log.Println("Building LRU index.")
-
-	c.lru = NewSizedLRU(maxSizeBytes, onEvict, len(result.item))
+	c.lru = NewSizedLRU(maxSizeBytes, onEvict, 0)
 
 	log.Printf("Will evict at max size: %.2f GB", bytesToGigaBytes(maxSizeBytes))
 
-	if cc.maxSizeHardLimit > 0 {
-		// Only set and print if optional limit is enabled.
-		c.lru.maxSizeHardLimit = cc.maxSizeHardLimit
-		log.Printf("Will reject requests at hard limit: %.2f GB",
-			bytesToGigaBytes(c.lru.maxSizeHardLimit))
+	// Reject writes rather than filling the disk, if evictions cannot
+	// keep up despite the backpressure below.
+	c.lru.maxSizeHardLimit = cc.maxSizeHardLimit
+	if c.lru.maxSizeHardLimit <= 0 {
+		// Leave room for the eviction backlog and for blobs that are
+		// being written concurrently.
+		c.lru.maxSizeHardLimit = maxSizeBytes + max(maxSizeBytes/20, minHardLimitMargin)
+	}
+	log.Printf("Will reject requests at hard limit: %.2f GB",
+		bytesToGigaBytes(c.lru.maxSizeHardLimit))
+
+	// Delay writes when more than 2% of the cache is waiting to be removed.
+	c.evictionBacklogLimit = max(maxSizeBytes/50, minEvictionBacklogLimit)
+
+	idleTrimPercent := int64(cc.idleTrimTargetPercent)
+	if idleTrimPercent == 0 {
+		idleTrimPercent = defaultIdleTrimTargetPercent
+	}
+	if idleTrimPercent < 100 {
+		c.idleTrimTarget = maxSizeBytes / 100 * idleTrimPercent
+		log.Printf("Will trim the cache to %d%% of max size when idle", idleTrimPercent)
 	}
 
 	// Start one single goroutine running in background, continuously
@@ -613,20 +675,98 @@ func (c *diskCache) loadExistingFiles(maxSizeBytes int64, cc CacheConfig) error 
 	// limit of 10,000 operating system threads is not reached. Otherwise,
 	// the number of concurrent removals could explode when a large new
 	// file suddenly evicts thousands of old small files.
-	go c.lru.performQueuedEvictionsContinuously()
+	evictionWorkers := cc.evictionWorkers
+	if evictionWorkers <= 0 {
+		evictionWorkers = defaultEvictionWorkers()
+	}
+	log.Printf("Removing evicted files with %d goroutines", evictionWorkers)
+	for i := 0; i < evictionWorkers; i++ {
+		go c.lru.performQueuedEvictionsContinuously()
+	}
+}
 
-	for i := 0; i < len(result.item); i++ {
-		ok := c.lru.addExisting(result.metadata[i].lookupKey, *result.item[i])
-		if !ok {
-			err = os.Remove(filepath.Join(c.dir, result.metadata[i].lookupKey))
-			if err != nil {
-				return err
+// See WithIdleTrimTargetPercent.
+const defaultIdleTrimTargetPercent = 90
+
+// The smallest margin between the max size and the default hard limit.
+const minHardLimitMargin = 64 * 1024 * 1024
+
+// The eviction backlog limit for small caches, writes never wait if the
+// backlog is smaller than this.
+const minEvictionBacklogLimit = 4 * 1024 * 1024
+
+func (c *diskCache) startIdleTrimming() {
+	if c.idleTrimTarget > 0 {
+		go c.trimWhenIdle()
+	}
+}
+
+func defaultEvictionWorkers() int {
+	if runtime.GOOS == "darwin" {
+		// On APFS, a single goroutine could not keep up with ~5000
+		// writes/s from 1000 clients, and disk usage grew to 2.8x
+		// the max size. 4 goroutines kept it within ~6%.
+		return 4
+	}
+
+	// Benchmarks on Linux with XFS showed that a single goroutine is
+	// fastest. Keep that until benchmarked under write load.
+	return 1
+}
+
+// The number of files to add to the index each time the lock is acquired
+// while loading, to avoid blocking requests for long.
+const loadBatchSize = 4096
+
+// loadExistingFiles lists all files in the cache directory, and adds them to the
+// LRU index so that they can be served. Files are sorted by access time first,
+// so that the eviction behavior is preserved across server restarts.
+//
+// This may run while requests are being served. If waitForEvictions is
+// true, wait for the files that did not fit in the cache to be removed.
+func (c *diskCache) loadExistingFiles(waitForEvictions bool) error {
+	start := time.Now()
+	log.Printf("Loading existing files in %s.\n", c.dir)
+
+	result, err := c.scanDir()
+	if err != nil {
+		log.Printf("Failed to scan cache dir: %s", err.Error())
+		return err
+	}
+
+	if n := c.numIgnoredFiles.Load(); n > 0 {
+		log.Printf("Warning: ignored %d unexpected files/directories in the cache dir", n)
+	}
+	if n := c.numRemovedTempfiles.Load(); n > 0 {
+		log.Printf("Removed %d stale tempfiles from the cache dir", n)
+	}
+
+	log.Println("Sorting cache files by atime.")
+	sort.Sort(result)
+
+	log.Println("Building LRU index.")
+
+	// Add the most recently used files first, the least recently used
+	// files are added to the back of the LRU list.
+	numLoaded := 0
+	for i := len(result.item) - 1; i >= 0; {
+		c.mu.Lock()
+		for end := i - loadBatchSize; i >= 0 && i > end; i-- {
+			if c.lru.addLoaded(result.metadata[i].lookupKey, *result.item[i]) {
+				numLoaded++
 			}
 		}
+		c.mu.Unlock()
 	}
-	c.lru.finishAddingExisting()
 
-	if c.lru.queuedEvictionsSize.Load() > 0 {
+	c.mu.Lock()
+	c.lru.finishLoading()
+	c.mu.Unlock()
+
+	log.Printf("Loaded %d of %d cache files in %s.", numLoaded, len(result.item),
+		time.Since(start).Round(time.Millisecond))
+
+	if waitForEvictions && c.lru.queuedEvictionsSize.Load() > 0 {
 		// We were either restarted with a lower cache size, or there is still
 		// a backlog of blobs to be removed. Wait for them to be removed before
 		// accepting connections, to avoid confusing error logs.
@@ -643,6 +783,15 @@ func (c *diskCache) loadExistingFiles(maxSizeBytes int64, cc CacheConfig) error 
 	log.Println("Finished loading disk cache files.")
 
 	return nil
+}
+
+func defaultDiskWriteConcurrency() int64 {
+	if runtime.GOOS == "darwin" {
+		return 16
+	}
+
+	// Not benchmarked on other platforms yet, keep the historic value.
+	return 5000
 }
 
 func bytesToGigaBytes(bytes int64) float64 {

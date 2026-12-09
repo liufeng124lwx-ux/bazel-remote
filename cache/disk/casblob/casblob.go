@@ -528,6 +528,12 @@ var ErrBadInput = errors.New("bad input")
 // Errors about the data read from r wrap ErrBadInput: a wrong size or hash, or, with
 // Zstandard compression, a failure to read it.
 func WriteAndClose(zstd zstdimpl.ZstdImpl, r io.Reader, f *os.File, t CompressionType, hash string, size int64) (int64, error) {
+	return WriteAndCloseWithSync(zstd, r, f, t, hash, size, true)
+}
+
+// WriteAndCloseWithSync is like WriteAndClose, but only calls f.Sync()
+// before closing f if `sync` is true.
+func WriteAndCloseWithSync(zstd zstdimpl.ZstdImpl, r io.Reader, f *os.File, t CompressionType, hash string, size int64, sync bool) (int64, error) {
 	var err error
 	defer func() { _ = f.Close() }()
 
@@ -665,9 +671,11 @@ func WriteAndClose(zstd zstdimpl.ZstdImpl, r io.Reader, f *os.File, t Compressio
 		return -1, fmt.Errorf("failed to write chunk offsets: %w", err)
 	}
 
-	err = f.Sync()
-	if err != nil {
-		return -1, fmt.Errorf("failed to sync file: %w", err)
+	if sync {
+		err = f.Sync()
+		if err != nil {
+			return -1, fmt.Errorf("failed to sync file: %w", err)
+		}
 	}
 
 	err = f.Close()
