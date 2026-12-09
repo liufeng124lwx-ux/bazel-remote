@@ -233,6 +233,12 @@ func GetCliFlags() []cli.Flag {
 				"of --max_size, to leave room for bursts of writes. 0 means the default (90), 100 disables it.",
 			EnvVars: []string{"BAZEL_REMOTE_IDLE_TRIM_TARGET_PERCENT"},
 		},
+		&cli.StringFlag{
+			Name: "stats_history_file",
+			Usage: "Where to keep the history of the statistics shown at /stats, so that it survives restarts. " +
+				"It must be outside of --dir. Empty keeps the history in memory only.",
+			EnvVars: []string{"BAZEL_REMOTE_STATS_HISTORY_FILE"},
+		},
 		&cli.DurationFlag{
 			Name:        "http_idle_timeout",
 			Value:       0,

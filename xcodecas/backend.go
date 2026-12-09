@@ -27,6 +27,10 @@ type Backend interface {
 	PutKV(ctx context.Context, key []byte, value []byte) error
 }
 
+// UserAgent identifies requests from the proxy, so that the bazel-remote
+// statistics can tell Xcode apart from ccache.
+const UserAgent = "xcode-cas-proxy/1"
+
 // HTTPBackend talks to a bazel-remote server over its HTTP API. CAS records
 // are stored as CAS blobs (verified and compressed by bazel-remote) and
 // key-value entries as AC entries, which requires bazel-remote to run with
@@ -97,6 +101,7 @@ func (b *HTTPBackend) get(ctx context.Context, path string, zstdEncoded bool) ([
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", UserAgent)
 	if zstdEncoded {
 		req.Header.Set("Accept-Encoding", "zstd")
 	}
@@ -164,6 +169,7 @@ func (b *HTTPBackend) put(ctx context.Context, path string, size int64, body io.
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("User-Agent", UserAgent)
 	if zstdEncoded {
 		// The compressed size is unknown, bazel-remote reads the size of
 		// the uncompressed blob from this header.

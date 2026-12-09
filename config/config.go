@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -139,6 +140,7 @@ type Config struct {
 	MaxConcurrentDiskWrites     int64                     `yaml:"max_concurrent_disk_writes"`
 	EvictionWorkers             int                       `yaml:"eviction_workers"`
 	IdleTrimTargetPercent       int                       `yaml:"idle_trim_target_percent"`
+	StatsHistoryFile            string                    `yaml:"stats_history_file"`
 
 	// Fields that are created by combinations of the flags above.
 	ProxyBackend cache.Proxy
@@ -316,6 +318,14 @@ func validateConfig(c *Config) error {
 
 	if c.MaxSize <= 0 {
 		return errors.New("the 'max_size' flag/key must be set to a value > 0")
+	}
+
+	if c.StatsHistoryFile != "" {
+		dir, err1 := filepath.Abs(c.Dir)
+		file, err2 := filepath.Abs(c.StatsHistoryFile)
+		if err1 == nil && err2 == nil && strings.HasPrefix(file, dir+string(filepath.Separator)) {
+			return errors.New("stats_history_file must be outside of dir")
+		}
 	}
 
 	if c.StorageMode != "zstd" && c.StorageMode != "uncompressed" {
@@ -733,6 +743,7 @@ func get(ctx *cli.Context) (*Config, error) {
 	c.MaxConcurrentDiskWrites = ctx.Int64("max_concurrent_disk_writes")
 	c.EvictionWorkers = ctx.Int("eviction_workers")
 	c.IdleTrimTargetPercent = ctx.Int("idle_trim_target_percent")
+	c.StatsHistoryFile = ctx.String("stats_history_file")
 
 	return c, nil
 }

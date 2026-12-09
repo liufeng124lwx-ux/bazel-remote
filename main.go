@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/buchgr/bazel-remote/v2/config"
 	"github.com/buchgr/bazel-remote/v2/ldap"
 	"github.com/buchgr/bazel-remote/v2/server"
+	"github.com/buchgr/bazel-remote/v2/stats"
 	"github.com/buchgr/bazel-remote/v2/utils/authcache"
 	"github.com/buchgr/bazel-remote/v2/utils/flags"
 	"github.com/buchgr/bazel-remote/v2/utils/idle"
@@ -106,6 +108,8 @@ func run(ctx *cli.Context) error {
 
 	idleTimeoutChan := make(chan struct{}, 1)
 
+	var statsHistory atomic.Pointer[stats.History]
+
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -114,6 +118,10 @@ func run(ctx *cli.Context) error {
 			log.Printf("Received signal: %s, attempting graceful shutdown", sig)
 		case <-idleTimeoutChan:
 			log.Println("Idle timeout reached, attempting graceful shutdown")
+		}
+
+		if h := statsHistory.Load(); h != nil {
+			h.Save()
 		}
 
 		go func() {
@@ -182,6 +190,19 @@ func run(ctx *cli.Context) error {
 	}
 	diskCache.RegisterMetrics()
 
+	statsRecorder := stats.NewRecorder()
+	history := stats.NewHistory(stats.HistoryOptions{
+		Dir:     c.Dir,
+		MaxSize: int64(c.MaxSize) * 1024 * 1024 * 1024,
+		File:    c.StatsHistoryFile,
+		CacheStats: func() (int64, int) {
+			size, _, items, _ := diskCache.Stats()
+			return size, items
+		},
+	})
+	history.Start()
+	statsHistory.Store(history)
+
 	servers := new(errgroup.Group)
 
 	var htpasswdChecker *authcache.Checker
@@ -215,7 +236,7 @@ func run(ctx *cli.Context) error {
 	log.Println("Mangling non-empty instance names with AC keys:", acKeyManglingStatus)
 
 	servers.Go(func() error {
-		err := startHttpServer(c, &httpServer, htpasswdChecker, idleTimer, httpSem, diskCache)
+		err := startHttpServer(c, &httpServer, htpasswdChecker, idleTimer, httpSem, diskCache, statsRecorder, history)
 		if err != nil {
 			log.Fatal("HTTP server returned fatal error:", err)
 		}
@@ -250,7 +271,8 @@ const (
 
 func startHttpServer(c *config.Config, httpServer **http.Server,
 	htpasswdChecker *authcache.Checker, idleTimer *idle.Timer,
-	httpSem *semaphore.Weighted, diskCache disk.Cache) error {
+	httpSem *semaphore.Weighted, diskCache disk.Cache,
+	statsRecorder *stats.Recorder, history *stats.History) error {
 
 	idleTimeout := c.HTTPIdleTimeout
 	if idleTimeout == 0 {
@@ -309,17 +331,34 @@ func startHttpServer(c *config.Config, httpServer **http.Server,
 		})
 	}
 
-	var statusHandler http.HandlerFunc = h.StatusPageHandler
+	// Status pages need the same authentication as reads.
+	readAuth := func(handler http.HandlerFunc) http.HandlerFunc {
+		if !c.AllowUnauthenticatedReads {
+			if c.TLSCaFile != "" {
+				return h.VerifyClientCertHandler(handler).ServeHTTP
+			} else if c.HtpasswdFile != "" {
+				return basicAuthWrapper(handler, basicAuthenticator)
+			} else if c.LDAP != nil {
+				return basicAuthWrapper(handler, ldapAuthenticator)
+			}
+		}
+		return handler
+	}
 
-	if !c.AllowUnauthenticatedReads {
-		if c.TLSCaFile != "" {
-			statusHandler = h.VerifyClientCertHandler(statusHandler).ServeHTTP
-		} else if c.HtpasswdFile != "" {
-			statusHandler = basicAuthWrapper(statusHandler, basicAuthenticator)
-		} else if c.LDAP != nil {
-			statusHandler = basicAuthWrapper(statusHandler, ldapAuthenticator)
+	statusHandler := readAuth(h.StatusPageHandler)
+
+	version := gitTags
+	if version == "" || version == "{GIT_TAGS}" {
+		version = gitCommit
+		if len(version) > 8 && version != "{STABLE_GIT_COMMIT}" {
+			version = version[:8]
+		} else if version == "{STABLE_GIT_COMMIT}" {
+			version = ""
 		}
 	}
+	mux.HandleFunc("/stats", readAuth(history.DashboardHandler))
+	mux.HandleFunc("/stats/", readAuth(history.DashboardHandler))
+	mux.HandleFunc("/stats/data", readAuth(history.DataHandler(version)))
 
 	if c.EnableEndpointMetrics {
 		log.Println("Endpoint metrics: enabled")
@@ -363,7 +402,7 @@ func startHttpServer(c *config.Config, httpServer **http.Server,
 	}
 
 	mux.HandleFunc("/status", statusHandler)
-	mux.HandleFunc("/", cacheHandler)
+	mux.HandleFunc("/", statsRecorder.Wrap(cacheHandler))
 
 	var ln net.Listener
 	var err error

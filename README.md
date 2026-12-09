@@ -268,6 +268,11 @@ OPTIONS:
       for bursts of writes. 0 means the default (90), 100 disables it.
       (default: 0) [$BAZEL_REMOTE_IDLE_TRIM_TARGET_PERCENT]
 
+   --stats_history_file value Where to keep the history of the statistics
+      shown at /stats, so that it survives restarts. It must be outside of
+      --dir. Empty keeps the history in memory only.
+      [$BAZEL_REMOTE_STATS_HISTORY_FILE]
+
    --http_idle_timeout value How long to keep idle HTTP keep-alive
       connections open. 0 means the default (2m), a negative value disables
       the timeout. (default: 2m) [$BAZEL_REMOTE_HTTP_IDLE_TIMEOUT]
@@ -562,6 +567,11 @@ http_address: 0.0.0.0:8080
 # the cache is at most this percentage of max_size, so that bursts of
 # writes have room without waiting for removals (0 means 90, 100 disables):
 #idle_trim_target_percent: 90
+
+# The page at /stats shows hit rates per client (ccache, Xcode, Bazel),
+# traffic, latency, cache size and evictions over the last 7 days. Keep its
+# history in this file (outside of dir) so that it survives restarts:
+#stats_history_file: /var/lib/bazel-remote/stats.json
 
 # Specify a certificate if you want to use HTTPS and gRPCs:
 #tls_cert_file: path/to/tls.cert
